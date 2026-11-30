@@ -96,7 +96,7 @@ fn format_message_type(ty: MessageType) -> String {
 
 /// The fields worth filtering on, as flat entries of the table.
 fn set_message_fields(t: &Table, message: &Message) -> LuaResult<()> {
-    // Every action has a result id and a name, at the same field numbers.
+    // Every action has a name, and all but the spans a result id, at the same field numbers.
     let action = match message {
         Message::GetStateAction(m) => Some((m.result_id, &m.name)),
         Message::GetStateKeysAction(m) => Some((m.result_id, &m.name)),
@@ -110,12 +110,14 @@ fn set_message_fields(t: &Table, message: &Message) -> LuaResult<()> {
         Message::SendSignalAction(m) => Some((m.result_id, &m.name)),
         Message::FlushAction(m) => Some((m.result_id, &m.name)),
         Message::AtomicGroupAction(m) => Some((m.result_id, &m.name)),
-        Message::SpanStartAction(m) => Some((m.result_id, &m.name)),
-        Message::SpanEndAction(m) => Some((m.result_id, &m.name)),
+        Message::SpanStartAction(m) => Some((0, &m.name)),
+        Message::SpanEndAction(m) => Some((0, &m.name)),
         _ => None,
     };
     if let Some((result_id, name)) = action {
-        t.set("result_id", result_id)?;
+        if result_id != 0 {
+            t.set("result_id", result_id)?;
+        }
         if !name.is_empty() {
             t.set("action_name", name.as_str())?;
         }

@@ -19,7 +19,7 @@ use restate_types::sharding::KeyRange;
 use restate_types::{LimitKey, Scope};
 use restate_util_string::ReString;
 use restate_worker_api::invoker::{
-    InvokerProposal, SuspendIdleTarget, invocation_reader::InvocationReader,
+    FencedEffect, SuspendIdleTarget, invocation_reader::InvocationReader,
 };
 
 use crate::InvocationStateMachine;
@@ -33,7 +33,7 @@ use crate::InvocationStateMachine;
 /// through [`Self::mark_suspendable`], [`Self::clear_suspendable`] and [`Self::eager_suspend`].
 #[derive(Debug)]
 pub(super) struct InvocationStateMachineManager<SR> {
-    output_tx: mpsc::Sender<InvokerProposal>,
+    output_tx: mpsc::Sender<FencedEffect>,
     invocation_state_machines: HashMap<InvocationId, InvocationStateMachine>,
     suspendable: SuspendableIndex,
     _partition_key_range: KeyRange,
@@ -48,7 +48,7 @@ where
     pub(super) fn new(
         partition_key_range: KeyRange,
         storage_reader: SR,
-        sender: mpsc::Sender<InvokerProposal>,
+        sender: mpsc::Sender<FencedEffect>,
     ) -> Self {
         Self {
             output_tx: sender,
@@ -65,7 +65,7 @@ where
     }
 
     #[inline]
-    pub(super) fn partition_sender(&self) -> &mpsc::Sender<InvokerProposal> {
+    pub(super) fn partition_sender(&self) -> &mpsc::Sender<FencedEffect> {
         &self.output_tx
     }
 
@@ -77,7 +77,7 @@ where
     pub(super) fn resolve_invocation(
         &mut self,
         invocation_id: &InvocationId,
-    ) -> Option<(&mpsc::Sender<InvokerProposal>, &mut InvocationStateMachine)> {
+    ) -> Option<(&mpsc::Sender<FencedEffect>, &mut InvocationStateMachine)> {
         self.invocation_state_machines
             .get_mut(invocation_id)
             .map(|ism| (&self.output_tx, ism))
@@ -105,7 +105,7 @@ where
     pub(super) fn handle_for_invocation<R>(
         &mut self,
         invocation_id: &InvocationId,
-        f: impl FnOnce(&mpsc::Sender<InvokerProposal>, &mut InvocationStateMachine) -> R,
+        f: impl FnOnce(&mpsc::Sender<FencedEffect>, &mut InvocationStateMachine) -> R,
     ) -> Option<R> {
         if let Some((tx, ism)) = self.resolve_invocation(invocation_id) {
             Some(f(tx, ism))
@@ -121,7 +121,7 @@ where
     pub(super) fn remove_invocation(
         &mut self,
         invocation_id: &InvocationId,
-    ) -> Option<(&mpsc::Sender<InvokerProposal>, &SR, InvocationStateMachine)> {
+    ) -> Option<(&mpsc::Sender<FencedEffect>, &SR, InvocationStateMachine)> {
         let ism = self.invocation_state_machines.remove(invocation_id)?;
         if let Some(seq) = ism.suspendable_seq() {
             self.suspendable.remove(&ism, seq, *invocation_id);
