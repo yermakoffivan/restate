@@ -655,6 +655,14 @@ where
                 feature_changes.push(PartitionFeatureChange::RetireJournalV1);
             }
 
+            // Also rides along once the partition requires v1.8.2 anyway; the option enables it
+            // on its own.
+            if config.common.experimental.is_probe_enabled()
+                && !processor.fsm().features().is_probe_enabled()
+            {
+                feature_changes.push(PartitionFeatureChange::EnableProbe);
+            }
+
             // Changes that cost no rollback ride along once every replica is held to their
             // minimum version: by the changes enabled before, or by the barrier this round
             // proposes anyway, which also holds the replicas to the partition's current minimum.
@@ -1423,7 +1431,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             barrier.feature_changes,
-            [PartitionFeatureChange::EnableVqLifecycleRefined.id()]
+            [
+                PartitionFeatureChange::EnableVqLifecycleRefined.id(),
+                PartitionFeatureChange::EnableProbe.id()
+            ]
         );
         assert_eq!(barrier.version, *restate_types::RESTATE_VERSION_1_8_2);
         Ok(())
@@ -1472,6 +1483,7 @@ mod tests {
                 vq_lifecycle_refined: true,
                 invocation_status_output_blob: true,
                 journal_v1_retired: true,
+                probe: true,
             },
         );
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();

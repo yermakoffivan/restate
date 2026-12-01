@@ -93,6 +93,13 @@ pub trait PartitionFeatures {
         self.has_feature(PartitionFeatureChange::EnableVqLifecycleRefined)
     }
 
+    /// Whether the partition accepts synthetic probes.
+    ///
+    /// *Since v1.8.2*
+    fn is_probe_enabled(&self) -> bool {
+        self.has_feature(PartitionFeatureChange::EnableProbe)
+    }
+
     /// The newest Restate version the enabled changes require. Changes are enabled only by
     /// version barriers, so every replica of the partition is held to it, unlike the stored
     /// minimum version, which storage features raise on each replica on its own.
@@ -279,15 +286,15 @@ mod tests {
             before_1_8_2.riding_along(&[EnableByteOffsets], None),
             before_1_8_2.riding_along(&[], Some(&RESTATE_VERSION_1_8_2)),
         ] {
-            assert_eq!(riding, [EnableVqLifecycleRefined]);
+            assert_eq!(riding, [EnableVqLifecycleRefined, EnableProbe]);
         }
         // Not twice.
         assert!(
             with_byte_offsets
-                .riding_along(&[EnableVqLifecycleRefined], None)
+                .riding_along(&[EnableVqLifecycleRefined, EnableProbe], None)
                 .is_empty()
         );
-        let refined = features(&[EnableByteOffsets, EnableVqLifecycleRefined]);
+        let refined = features(&[EnableByteOffsets, EnableVqLifecycleRefined, EnableProbe]);
         assert!(refined.riding_along(&[], None).is_empty());
     }
 }
