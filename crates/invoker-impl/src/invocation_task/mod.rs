@@ -57,7 +57,7 @@ use restate_worker_api::invoker::invocation_reader::{
 use super::Notification;
 use crate::TokenBucket;
 use crate::error::{InvocationMemoryExhausted, InvokerError};
-use crate::fair_channel;
+use crate::fair_channel::{self, UNMEASURED_PAYLOAD_WEIGHT};
 use crate::metric_definitions::{INVOKER_EAGER_STATE_TRUNCATED, INVOKER_TASK_DURATION};
 
 // Clippy false positive, might be caused by Bytes contained within HeaderValue.
@@ -183,9 +183,6 @@ pub(super) struct InvocationTaskOutput {
     pub(super) fencing_token: FencingToken,
     pub(super) inner: InvocationTaskOutputInner,
 }
-
-/// Rough weight of the heap allocations of outputs whose payload isn't measured.
-const UNMEASURED_PAYLOAD_WEIGHT: usize = 64;
 
 impl fair_channel::Weight for InvocationTaskOutput {
     fn weight(&self) -> usize {

@@ -67,7 +67,7 @@ use restate_worker_api::invoker::{
 };
 
 use crate::explicit_recovery::{
-    EffectSink, ErInvocationStateMachine, ErNotification, ErTask, ErTaskEvent, ErTaskMessage,
+    EffectSink, ErInvocationStateMachine, ErNotification, ErTask, ErTaskEffect, ErTaskMessage,
     ErTaskOutput, FailureOutcome,
 };
 
@@ -130,6 +130,23 @@ trait InvocationTaskRunner<SR> {
         storage_reader: SR,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
+        task_pool: &mut JoinSet<()>,
+        budget: LocalMemoryPool,
+    ) -> AbortHandle;
+
+    /// Starts the task of one attempt of the explicit recovery protocol family.
+    #[allow(clippy::too_many_arguments)]
+    fn start_er_task(
+        &self,
+        options: &InvokerOptions,
+        invocation_id: InvocationId,
+        invocation_target: InvocationTarget,
+        attempt: NonZeroU32,
+        limit_key: LimitKey<ReString>,
+        idempotency_key: Option<ReString>,
+        storage_reader: SR,
+        effects: EffectSink,
+        notifications: mpsc::UnboundedReceiver<ErNotification>,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle;
@@ -209,6 +226,42 @@ where
             .run(storage_reader, budget),
         )
     }
+
+    fn start_er_task(
+        &self,
+        opts: &InvokerOptions,
+        invocation_id: InvocationId,
+        invocation_target: InvocationTarget,
+        attempt: NonZeroU32,
+        limit_key: LimitKey<ReString>,
+        idempotency_key: Option<ReString>,
+        storage_reader: IR,
+        effects: EffectSink,
+        notifications: mpsc::UnboundedReceiver<ErNotification>,
+        task_pool: &mut JoinSet<()>,
+        budget: LocalMemoryPool,
+    ) -> AbortHandle {
+        spawn_invocation_task(
+            task_pool,
+            "explicit-recovery-task",
+            ErTask {
+                client: self.client.clone(),
+                schemas: self.schemas.clone(),
+                invocation_id,
+                invocation_target,
+                attempt: attempt.get(),
+                limit_key: (!limit_key.is_none()).then(|| limit_key.to_string().into()),
+                idempotency_key,
+                default_inactivity_timeout: opts.inactivity_timeout.into(),
+                shutdown_timeout: opts.explicit_recovery_shutdown_timeout.into(),
+                eager_state_size_limit: opts.eager_state_size_limit(),
+                message_size_limit: opts.message_size_limit().get(),
+                effects,
+                notifications,
+            }
+            .run(storage_reader, budget),
+        )
+    }
 }
 
 /// Currently the invoker id is mainly used with invoker specific
@@ -275,7 +328,6 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
 
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = mpsc::unbounded_channel();
-        let er_client = Some(client.clone());
 
         Self {
             input_tx,
@@ -283,7 +335,6 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
             inner: ServiceInner {
                 er_state_machines: Default::default(),
                 er_task_outputs: Default::default(),
-                er_client,
                 input_rx,
                 status_rx,
                 task_outputs: Default::default(),
@@ -416,8 +467,6 @@ struct ServiceInner<InvocationTaskRunner, Schemas, StorageReader> {
     er_state_machines: HashMap<InvocationId, ErInvocationStateMachine>,
     // Output of the explicit recovery tasks, one bounded queue per attempt
     er_task_outputs: fair_channel::Receiver<ErTaskMessage>,
-    /// `None` in tests that never run an explicit recovery attempt.
-    er_client: Option<ServiceClient>,
 }
 
 impl<ITR, Schemas, IR> ServiceInner<ITR, Schemas, IR>
@@ -667,22 +716,8 @@ where
         attempt: NonZeroU32,
     ) {
         let invocation_id = command.invocation_id;
-        // A new attempt replaces whatever ran for the invocation.
+        // A new attempt replaces the one that ran for the invocation, if any.
         self.abort_er(&invocation_id);
-        if let Some((_, _, mut old_ism)) = self
-            .invocation_state_machine_manager
-            .remove_invocation(&invocation_id)
-        {
-            if let Some(timer_key) = old_ism.take_retry_timer_key() {
-                self.retry_timers.try_remove(&timer_key);
-            }
-            old_ism.abort();
-        }
-        let Some(client) = self.er_client.clone() else {
-            warn!(restate.invocation.id = %invocation_id, "No service client to run an explicit recovery attempt");
-            return;
-        };
-
         let (mut retry_iter, on_max_attempts) =
             self.schemas.live_load().resolve_invocation_retry_policy(
                 None,
@@ -692,27 +727,13 @@ where
         retry_iter.fast_forward(command.permit.metadata.retry_attempts as usize);
 
         let (notifications_tx, notifications_rx) = mpsc::unbounded_channel();
-        let task = ErTask {
-            client,
-            schemas: self.schemas.clone(),
+        let effects = EffectSink {
+            tx: Rc::new(
+                self.er_task_outputs
+                    .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
+            ),
             invocation_id,
-            invocation_target: command.invocation_target.clone(),
-            attempt: attempt.get(),
-            limit_key: (!command.limit_key.is_none()).then(|| command.limit_key.to_string().into()),
-            idempotency_key: command.idempotency_key.clone(),
-            default_inactivity_timeout: options.inactivity_timeout.into(),
-            shutdown_timeout: options.explicit_recovery_shutdown_timeout.into(),
-            eager_state_size_limit: options.eager_state_size_limit(),
-            message_size_limit: options.message_size_limit().get(),
-            effects: EffectSink {
-                tx: Rc::new(
-                    self.er_task_outputs
-                        .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
-                ),
-                invocation_id,
-                fencing_token: command.fencing_token,
-            },
-            notifications: notifications_rx,
+            fencing_token: command.fencing_token,
         };
         let reader = self
             .invocation_state_machine_manager
@@ -721,10 +742,18 @@ where
         // The scheduler supplies a pre-acquired lease, the initial memory of what the attempt
         // reads from storage and sends to the SDK.
         let budget = self.create_outbound_budget(options, command.permit.take_memory_budget());
-        let abort_handle = spawn_invocation_task(
+        let abort_handle = self.invocation_task_runner.start_er_task(
+            options,
+            invocation_id,
+            command.invocation_target.clone(),
+            attempt,
+            command.limit_key.clone(),
+            command.idempotency_key.clone(),
+            reader,
+            effects,
+            notifications_rx,
             &mut self.invocation_tasks,
-            "explicit-recovery-task",
-            task.run(reader, budget),
+            budget,
         );
         debug!(
             restate.invocation.id = %invocation_id,
@@ -762,7 +791,7 @@ where
         let ErTaskMessage {
             invocation_id,
             fencing_token,
-            event,
+            effect,
         } = message;
         let Some(sm) = self.er_state_machines.get(&invocation_id) else {
             trace!(restate.invocation.id = %invocation_id, "Dropping output of an explicit recovery task without state machine");
@@ -772,19 +801,29 @@ where
             trace!(restate.invocation.id = %invocation_id, "Dropping output of a stale explicit recovery task");
             return;
         }
-        let effect = match event {
-            ErTaskEvent::Effect { effect, .. } => effect,
-            ErTaskEvent::Terminal(output) => {
+        let kind = match effect {
+            ErTaskEffect::AttemptStarted {
+                deployment_id,
+                protocol_version,
+            } => EffectKind::ErAttemptStarted {
+                deployment_id,
+                protocol_version,
+            },
+            ErTaskEffect::Action(action) => EffectKind::ErAction { action },
+            ErTaskEffect::JournalEvent(event) => EffectKind::JournalEvent {
+                event: RawEvent::from(*event),
+            },
+            ErTaskEffect::Ended(output) => {
                 let mut sm = self
                     .er_state_machines
                     .remove(&invocation_id)
                     .expect("checked above");
                 self.status_store.on_end(&invocation_id);
-                let kind = match output {
+                match output {
                     ErTaskOutput::End(output) => EffectKind::ErEnd { output },
                     // Not a failure: the invocation runs again, through the scheduler.
-                    ErTaskOutput::Restart { idle } => EffectKind::Yield {
-                        reason: YieldReason::ExplicitRecoveryRestart { idle },
+                    ErTaskOutput::Restart => EffectKind::Yield {
+                        reason: YieldReason::ExplicitRecoveryRestart,
                         error_event: None,
                         resume_at: None,
                     },
@@ -796,11 +835,7 @@ where
                     ErTaskOutput::Failed(error) => {
                         Self::er_failure_effect(&mut sm, invocation_id, error)
                     }
-                };
-                Box::new(Effect {
-                    invocation_id,
-                    kind,
-                })
+                }
             }
         };
         let _ = self
@@ -808,7 +843,10 @@ where
             .partition_sender()
             .send(FencedEffect {
                 fencing_token,
-                effect,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind,
+                }),
             })
             .await;
     }
@@ -1512,8 +1550,9 @@ where
 
     #[instrument(level = "trace", skip_all)]
     fn handle_abort_all(&mut self) {
-        for (_, sm) in self.er_state_machines.drain() {
+        for (invocation_id, sm) in self.er_state_machines.drain() {
             sm.abort_handle.abort();
+            self.status_store.on_end(&invocation_id);
         }
         let invocation_state_machines = self.invocation_state_machine_manager.remove_all();
 
@@ -2035,7 +2074,6 @@ mod tests {
                 ),
                 er_state_machines: Default::default(),
                 er_task_outputs: Default::default(),
-                er_client: None,
             };
             (input_tx, status_tx, output_rx, service_inner)
         }
@@ -2131,6 +2169,24 @@ mod tests {
                 ),
             )
         }
+
+        fn start_er_task(
+            &self,
+            _options: &InvokerOptions,
+            _invocation_id: InvocationId,
+            _invocation_target: InvocationTarget,
+            _attempt: NonZeroU32,
+            _limit_key: LimitKey<ReString>,
+            _idempotency_key: Option<ReString>,
+            _storage_reader: IR,
+            _effects: EffectSink,
+            _notifications: mpsc::UnboundedReceiver<ErNotification>,
+            task_pool: &mut JoinSet<()>,
+            _budget: LocalMemoryPool,
+        ) -> AbortHandle {
+            // Explicit recovery attempts are not mocked: just pending.
+            task_pool.spawn(pending())
+        }
     }
 
     // Just pending
@@ -2155,6 +2211,24 @@ mod tests {
         ) -> AbortHandle {
             task_pool.spawn(pending())
         }
+
+        fn start_er_task(
+            &self,
+            _options: &InvokerOptions,
+            _invocation_id: InvocationId,
+            _invocation_target: InvocationTarget,
+            _attempt: NonZeroU32,
+            _limit_key: LimitKey<ReString>,
+            _idempotency_key: Option<ReString>,
+            _storage_reader: SR,
+            _effects: EffectSink,
+            _notifications: mpsc::UnboundedReceiver<ErNotification>,
+            task_pool: &mut JoinSet<()>,
+            _budget: LocalMemoryPool,
+        ) -> AbortHandle {
+            // Explicit recovery attempts are not mocked: just pending.
+            task_pool.spawn(pending())
+        }
     }
 
     impl<SR> InvocationTaskRunner<SR> for Arc<AtomicUsize>
@@ -2177,6 +2251,24 @@ mod tests {
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
             self.fetch_add(1, Ordering::SeqCst);
+            task_pool.spawn(pending())
+        }
+
+        fn start_er_task(
+            &self,
+            _options: &InvokerOptions,
+            _invocation_id: InvocationId,
+            _invocation_target: InvocationTarget,
+            _attempt: NonZeroU32,
+            _limit_key: LimitKey<ReString>,
+            _idempotency_key: Option<ReString>,
+            _storage_reader: SR,
+            _effects: EffectSink,
+            _notifications: mpsc::UnboundedReceiver<ErNotification>,
+            task_pool: &mut JoinSet<()>,
+            _budget: LocalMemoryPool,
+        ) -> AbortHandle {
+            // Explicit recovery attempts are not mocked: just pending.
             task_pool.spawn(pending())
         }
     }
